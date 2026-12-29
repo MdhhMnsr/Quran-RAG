@@ -1,3 +1,5 @@
+from langchain_core.messages import SystemMessage
+
 import re
 import sys
 from langchain_anthropic import ChatAnthropic 
@@ -36,11 +38,16 @@ AGENT_SYSTEM = SYSTEM +"""
 Use the tools to get verses. Verses returned by the tools count as provided.
 For 'how many' or 'list all' questions, use count_word, once per word if needed."""
 
+SYSTEM_MSG = SystemMessage(content=[
+    {"type": "text", "text": AGENT_SYSTEM, "cache_control": {"type": "ephemeral"}}
+])
+
 tools = [search_verses, count_word]
 llm = ChatAnthropic(model="claude-opus-5-5", max_tokens=16000).bind_tools(tools)
 
 def call_claude(state:MessagesState):
-    message = llm.invoke([("system", AGENT_SYSTEM)] + state["messages"])
+    message = llm.invoke([SYSTEM_MSG] + state["messages"],
+                         cache_control={"type":"ephemeral"})
     return {"messages": [message]}
 
 builder = StateGraph(MessagesState)
@@ -64,13 +71,18 @@ def ask(question):
     calls = [f"{c['name']}({c['args']})" for m in messages if m.type == "ai" for c in m.tool_calls]
     tokens_in = sum(m.usage_metadata["input_tokens"] for m in messages if m.type == "ai")
     tokens_out = sum(m.usage_metadata["output_tokens"] for m in messages if m.type == "ai")
-    return final, sources, calls, tokens_in, tokens_out
+    details = [m.usage_metadata.get("input_token_details", {}) for m in messages if m.type
+== "ai"]
+    cache_read = sum(d.get("cache_read") or 0 for d in details)
+    cache_write = sum(d.get("cache_creation") or d.get("ephemeral_5m_input_tokens") or 0 for 
+d in details)
+    return final, sources, calls, tokens_in, tokens_out, cache_read, cache_write
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     question = " ".join(sys.argv[1:])
     try: 
-        final, sources, calls, tokens_in, tokens_out = ask(question)
+        final, sources, calls, tokens_in, tokens_out, cache_read, cache_write = ask(question)
     except GraphRecursionError:
         print("Stopped: the agent hit the 10-step limit.")
         sys.exit(1)
@@ -80,8 +92,11 @@ if __name__ == "__main__":
     else: 
         print(final.text)
     print("\nTools used:", "; ".join(calls) or "none")
-    cost = tokens_in / 1_000_000 * 4 + tokens_out / 1_000_000 *20 
-    print(f"Claude tokens: {tokens_in} in, {tokens_out} out (about ${cost:.4f})")
+    plain = tokens_in - cache_read - cache_write
+    cost = (plain * 4 + cache_read * 0.20 + cache_write * 5 + tokens_out *20) / 1_000_000
+    print(f"Claude tokens: {tokens_in} in ({cache_read} from cache, "
+          f"{cache_write} written), {tokens_out} out (about ${cost:.4f})")
     invented, unused = check_citations(final.text, sources)
-    print("Citations OK" if not invented else f"WARNING, not in sources: {', '.join(sorted(invented))}")
-    
+    print("Citations OK" if not invented
+          else f"WARNING, not in sources: {', '.join(sorted(invented))}")
+   
